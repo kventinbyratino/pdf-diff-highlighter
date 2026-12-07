@@ -70,6 +70,48 @@ def update_job_state(job_directory: Path, **changes: Any) -> dict[str, Any]:
     return state
 
 
+def _job_directory(root: Path, job_id: str) -> Path:
+    if not JOB_ID_PATTERN.fullmatch(job_id):
+        raise JobNotFoundError('Задача не найдена')
+    return root / job_id
+
+
+def _read_state(root: Path, job_id: str) -> dict[str, Any]:
+    try:
+        return read_json(_job_directory(root, job_id) / 'state.json')
+    except (OSError, ValueError) as exc:
+        raise JobNotFoundError('Задача не найдена') from exc
+
+
+def _authorized_state(root: Path, job_id: str, token: str) -> dict[str, Any]:
+    state = _read_state(root, job_id)
+    expected = str(state.get('token_hash', ''))
+    if not token or not hmac.compare_digest(expected, hash_job_token(token)):
+        raise JobAccessError('Нет доступа к задаче')
+    return state
+
+
+def _public_state(state: dict[str, Any], queue_position: int) -> dict[str, Any]:
+    return {key: value for key, value in state.items() if key not in {'token_hash', 'metrics_recorded'}} | {
+        'queue_position': queue_position,
+    }
+
+
+def read_job_status(root: Path, job_id: str, *, token: str) -> dict[str, Any]:
+    return _public_state(_authorized_state(root, job_id, token), 0)
+
+
+def read_job_result(root: Path, job_id: str, *, token: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    state = _authorized_state(root, job_id, token)
+    if state.get('status') != 'completed':
+        raise JobConflictError('Результат ещё не готов')
+    try:
+        payload = read_json(_job_directory(root, job_id) / 'result.json')
+    except (OSError, ValueError) as exc:
+        raise JobConflictError('Результат задачи недоступен') from exc
+    return state, payload
+
+
 class ComparisonJobManager:
     def __init__(
         self,
@@ -101,15 +143,10 @@ class ComparisonJobManager:
         self._dispatcher.start()
 
     def _job_directory(self, job_id: str) -> Path:
-        if not JOB_ID_PATTERN.fullmatch(job_id):
-            raise JobNotFoundError('Задача не найдена')
-        return self.root / job_id
+        return _job_directory(self.root, job_id)
 
     def _state(self, job_id: str) -> dict[str, Any]:
-        try:
-            return read_json(self._job_directory(job_id) / 'state.json')
-        except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError) as exc:
-            raise JobNotFoundError('Задача не найдена') from exc
+        return _read_state(self.root, job_id)
 
     def _write_state(self, job_id: str, state: dict[str, Any]) -> None:
         state['updated_at'] = utc_timestamp()
@@ -234,11 +271,7 @@ class ComparisonJobManager:
             return self.public_state(job_id, token=token), token
 
     def _authorize(self, job_id: str, token: str) -> dict[str, Any]:
-        state = self._state(job_id)
-        expected = str(state.get('token_hash', ''))
-        if not token or not hmac.compare_digest(expected, hash_job_token(token)):
-            raise JobAccessError('Нет доступа к задаче')
-        return state
+        return _authorized_state(self.root, job_id, token)
 
     def public_state(self, job_id: str, *, token: str) -> dict[str, Any]:
         with self._condition:
@@ -249,22 +282,11 @@ class ComparisonJobManager:
                     queue_position = self._pending.index(job_id) + 1
                 except ValueError:
                     queue_position = 1
-            return {
-                key: value
-                for key, value in state.items()
-                if key not in {'token_hash', 'metrics_recorded'}
-            } | {'queue_position': queue_position}
+            return _public_state(state, queue_position)
 
     def result(self, job_id: str, *, token: str) -> tuple[dict[str, Any], dict[str, Any]]:
         with self._condition:
-            state = self._authorize(job_id, token)
-            if state.get('status') != 'completed':
-                raise JobConflictError('Результат ещё не готов')
-            try:
-                payload = read_json(self._job_directory(job_id) / 'result.json')
-            except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError) as exc:
-                raise JobConflictError('Результат задачи недоступен') from exc
-            return state, payload
+            return read_job_result(self.root, job_id, token=token)
 
     def claim_metrics(self, job_id: str, *, token: str) -> tuple[bool, str]:
         with self._condition:

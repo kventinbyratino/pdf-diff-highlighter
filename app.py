@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 import threading
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 from urllib.parse import urlsplit
 import uuid
 
@@ -17,7 +17,7 @@ from flask import Flask, g, jsonify, make_response, render_template, request, se
 from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-from comparison_jobs import ComparisonJobManager
+from comparison_jobs import ComparisonJobManager, read_job_result, read_job_status
 from pdf_compare import compare_pdf_area, compare_pdfs, find_matching_area, render_pdf_page_preview
 from pdf_validation import PdfPairMetadata, PdfValidationError, UserFacingError, validate_pdf_pair
 from result_artifacts import ArtifactJob, ArtifactWriter, create_job, resolve_artifact, start_cleanup_worker
@@ -32,6 +32,7 @@ DEFAULT_PRECISION = 10
 MIN_AREA_SIZE = 40
 _job_managers_lock = threading.Lock()
 _job_managers: dict[str, ComparisonJobManager] = {}
+_queue_owner_handles: dict[Path, BinaryIO] = {}
 _heavy_operation_gate = threading.BoundedSemaphore(1)
 
 
@@ -77,6 +78,10 @@ class ServiceBusyError(UserFacingError):
     status_code = 429
 
 
+class QueueHandoffError(UserFacingError):
+    status_code = 503
+
+
 def configure_runtime(flask_app: Flask) -> None:
     metrics_path = os.environ.get('USAGE_METRICS_PATH')
     if metrics_path:
@@ -116,8 +121,28 @@ def _artifact_settings() -> tuple[Path, int]:
     )
 
 
+def _try_claim_queue(job_root: Path) -> bool:
+    import fcntl
+
+    if job_root in _queue_owner_handles:
+        return True
+    job_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handle = (job_root / '.queue-owner.lock').open('ab')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return False
+    except OSError:
+        handle.close()
+        raise
+    # Блокировка живёт до завершения процесса, включая ожидание задач.
+    _queue_owner_handles[job_root] = handle
+    return True
+
+
 def _job_manager() -> ComparisonJobManager:
-    job_root = Path(app.config['COMPARISON_JOB_ROOT'])
+    job_root = Path(app.config['COMPARISON_JOB_ROOT']).resolve()
     artifact_root, ttl_seconds = _artifact_settings()
     key = f'{job_root.absolute()}::{artifact_root.absolute()}'
     worker_command = app.config.get('COMPARISON_JOB_WORKER_COMMAND')
@@ -126,6 +151,8 @@ def _job_manager() -> ComparisonJobManager:
     with _job_managers_lock:
         manager = _job_managers.get(key)
         if manager is None:
+            if app.config.get('SERIALIZE_JOB_QUEUE') and not _try_claim_queue(job_root):
+                raise QueueHandoffError('Очередь сравнений перезапускается. Повторите запрос через несколько секунд.')
             manager = ComparisonJobManager(
                 job_root,
                 artifact_root,
@@ -185,6 +212,8 @@ def secure_response(response):
     response.headers['X-Request-ID'] = request_id
     if response.status_code == 429:
         response.headers['Retry-After'] = '10'
+    elif response.status_code == 503:
+        response.headers['Retry-After'] = '1'
     if request.path.startswith('/api/jobs'):
         response.headers['Cache-Control'] = 'no-store'
     duration_ms = round((time.monotonic() - getattr(g, 'request_started_at', time.monotonic())) * 1000, 2)
@@ -212,9 +241,18 @@ def _ui_mode() -> str:
     return 'km' if raw == 'km' else 'classic'
 
 
+def _optional_metrics(operation, *args):
+    try:
+        return operation(app, *args)
+    except (OSError, ValueError, OverflowError) as exc:
+        _log_event('usage_metrics_failed', logging.WARNING,
+                   operation=operation.__name__, exception_type=type(exc).__name__)
+        return {'unique_users': '—', 'comparisons': '—', 'uploads': '—'}
+
+
 def _render_home(**context):
     visitor_id, needs_cookie = resolve_visitor_id(request)
-    usage_metrics = context.pop('usage_metrics', None) or record_visit(app, visitor_id)
+    usage_metrics = context.pop('usage_metrics', None) or _optional_metrics(record_visit, visitor_id)
     ui_mode = _ui_mode()
     defaults = {
         'pdf_result': None,
@@ -240,7 +278,7 @@ def _error_response(message: str, status_code: int):
             'message': message,
             'request_id': request_id,
         }), status_code
-    return _render_home(error=message, usage_metrics=get_metrics(app)), status_code
+    return _render_home(error=message, usage_metrics=_optional_metrics(get_metrics)), status_code
 
 
 def _http_error_message(status_code: int) -> str:
@@ -256,6 +294,8 @@ def _http_error_message(status_code: int) -> str:
 
 @app.errorhandler(UserFacingError)
 def handle_user_error(exc: UserFacingError):
+    if isinstance(exc, QueueHandoffError) and request.method == 'POST':
+        _consume_request_body()
     return _error_response(str(exc), exc.status_code)
 
 
@@ -405,16 +445,17 @@ def create_comparison_job():
     precision = _parse_precision()
     align_pages = request.form.get('align_pages') == 'on'
     visitor_id, needs_cookie = resolve_visitor_id(request)
+    manager = _job_manager()
     with tempfile.TemporaryDirectory() as tmpdir:
         left_path, right_path, _metadata = _save_pair(tmpdir)
-        state, token = _job_manager().create_job(
+        state, token = manager.create_job(
             left_path,
             right_path,
             precision=precision,
             align_pages=align_pages,
             visitor_id=visitor_id,
         )
-    record_uploads(app, 2)
+    _optional_metrics(record_uploads, 2)
     response = make_response(jsonify({'status': 'accepted', 'job': state, 'job_token': token}), 202)
     if needs_cookie:
         response.set_cookie('pdf_diff_visitor', visitor_id, max_age=60 * 60 * 24 * 365 * 2, samesite='Lax')
@@ -423,7 +464,14 @@ def create_comparison_job():
 
 @app.get('/api/jobs/<job_id>')
 def comparison_job_status(job_id: str):
-    return jsonify({'status': 'ok', 'job': _job_manager().public_state(job_id, token=_job_token())})
+    token = _job_token()
+    try:
+        manager = _job_manager()
+    except QueueHandoffError:
+        state = read_job_status(Path(app.config['COMPARISON_JOB_ROOT']), job_id, token=token)
+    else:
+        state = manager.public_state(job_id, token=token)
+    return jsonify({'status': 'ok', 'job': state})
 
 
 @app.delete('/api/jobs/<job_id>')
@@ -433,10 +481,16 @@ def cancel_comparison_job(job_id: str):
 
 @app.get('/api/jobs/<job_id>/result')
 def comparison_job_result(job_id: str):
-    manager = _job_manager()
-    _state, payload = manager.result(job_id, token=_job_token())
-    should_record, visitor_id = manager.claim_metrics(job_id, token=_job_token())
-    usage_metrics = record_comparison(app, visitor_id) if should_record else get_metrics(app)
+    token = _job_token()
+    try:
+        manager = _job_manager()
+    except QueueHandoffError:
+        _state, payload = read_job_result(Path(app.config['COMPARISON_JOB_ROOT']), job_id, token=token)
+        usage_metrics = _optional_metrics(get_metrics)
+    else:
+        _state, payload = manager.result(job_id, token=token)
+        should_record, visitor_id = manager.claim_metrics(job_id, token=token)
+        usage_metrics = _optional_metrics(record_comparison, visitor_id) if should_record else _optional_metrics(get_metrics)
     pdf_result = _deserialize_result(payload)
     return _render_home(
         pdf_result=pdf_result,
@@ -455,7 +509,7 @@ def area_preview():
             left_path, right_path, metadata = _save_pair(tmpdir)
             page = _parse_page()
             _validate_page(page, metadata)
-            record_uploads(app, 2)
+            _optional_metrics(record_uploads, 2)
             return jsonify({
                 'status': 'ok',
                 'page_index': page,
@@ -486,7 +540,7 @@ def detect_area():
         left_path, right_path, metadata = _save_pair(tmpdir)
         page = _parse_page()
         _validate_page(page, metadata)
-        record_uploads(app, 2)
+        _optional_metrics(record_uploads, 2)
         try:
             return jsonify(find_matching_area(str(left_path), str(right_path), source_rect, page_index=page))
         except ValueError as exc:
@@ -505,7 +559,7 @@ def compare_area():
             left_path, right_path, metadata = _save_pair(tmpdir)
             page = _parse_page()
             _validate_page(page, metadata)
-            record_uploads(app, 2)
+            _optional_metrics(record_uploads, 2)
             try:
                 pdf_result = compare_pdf_area(
                     str(left_path),
@@ -521,7 +575,7 @@ def compare_area():
     except Exception:
         job.remove()
         raise
-    usage_metrics = record_comparison(app, resolve_visitor_id(request)[0])
+    usage_metrics = _optional_metrics(record_comparison, resolve_visitor_id(request)[0])
     return _render_home(pdf_result=pdf_result, precision=precision, usage_metrics=usage_metrics)
 
 
@@ -534,7 +588,7 @@ def compare_pdf():
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             left_path, right_path, _metadata = _save_pair(tmpdir)
-            record_uploads(app, 2)
+            _optional_metrics(record_uploads, 2)
             pdf_result = compare_pdfs(
                 str(left_path),
                 str(right_path),
@@ -546,7 +600,7 @@ def compare_pdf():
         job.remove()
         raise
 
-    usage_metrics = record_comparison(app, resolve_visitor_id(request)[0])
+    usage_metrics = _optional_metrics(record_comparison, resolve_visitor_id(request)[0])
     return _render_home(
         pdf_result=pdf_result,
         precision=precision,

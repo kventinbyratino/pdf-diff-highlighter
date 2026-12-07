@@ -21,7 +21,7 @@ def test_failed_replace_preserves_previous_metrics(tmp_path, monkeypatch):
         with pytest.raises(OSError, match='simulated'):
             usage_metrics.record_comparison(app, 'two')
     assert path.read_bytes() == before
-    assert list(tmp_path.iterdir()) == [path]
+    assert set(tmp_path.iterdir()) <= {path, tmp_path / '.metrics.json.lock'}
     assert usage_metrics.record_comparison(app, 'two')['comparisons'] == 2
 
 

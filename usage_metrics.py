@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,21 @@ def _normalize(raw: Any) -> dict[str, Any]:
     }
 
 
+@contextmanager
+def _write_lock(path: Path):
+    with _lock:
+        if os.name != 'posix':
+            yield
+            return
+        import fcntl
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Не блокируем заменяемый JSON: у файла блокировки постоянный inode.
+        with path.with_name(f'.{path.name}.lock').open('ab') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+
+
 def _read(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding='utf-8'))
@@ -95,8 +111,8 @@ def resolve_visitor_id(request: Request) -> tuple[str, bool]:
 
 
 def record_visit(app: Flask, visitor_id: str) -> dict[str, int]:
-    with _lock:
-        path = metrics_path(app)
+    path = metrics_path(app)
+    with _write_lock(path):
         metrics = _read(path)
         if visitor_id not in metrics['visitors']:
             metrics['visitors'].append(visitor_id)
@@ -110,8 +126,8 @@ def record_visit(app: Flask, visitor_id: str) -> dict[str, int]:
 
 
 def record_comparison(app: Flask, visitor_id: str) -> dict[str, int]:
-    with _lock:
-        path = metrics_path(app)
+    path = metrics_path(app)
+    with _write_lock(path):
         metrics = _read(path)
         if visitor_id not in metrics['visitors']:
             metrics['visitors'].append(visitor_id)
@@ -128,8 +144,8 @@ def record_comparison(app: Flask, visitor_id: str) -> dict[str, int]:
 def record_uploads(app: Flask, count: int) -> dict[str, int]:
     if count <= 0:
         return get_metrics(app)
-    with _lock:
-        path = metrics_path(app)
+    path = metrics_path(app)
+    with _write_lock(path):
         metrics = _read(path)
         metrics['uploads'] += count
         _write(path, metrics)
