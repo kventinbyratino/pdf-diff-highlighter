@@ -91,6 +91,12 @@ def _render_page(page: fitz.Page, zoom: float = RENDER_ZOOM) -> Image.Image:
     return Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
 
 
+def _render_region(page: fitz.Page, rect: dict[str, Any]) -> Image.Image:
+    bounds = _clamp_rect(rect, page.raster_size(RENDER_ZOOM))
+    pix = page.get_pixmap(matrix=fitz.Matrix(RENDER_ZOOM, RENDER_ZOOM), pixel_crop=bounds)
+    return Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
+
+
 def _clamp_rect(rect: dict[str, Any], size: tuple[int, int]) -> tuple[int, int, int, int]:
     width, height = size
     x = int(round(float(rect.get('x', 0))))
@@ -220,13 +226,13 @@ def compare_pdf_area(
             raise ValueError('Выбранный лист отсутствует в одном из PDF')
         left_pages = left_doc.page_count
         right_pages = right_doc.page_count
-        left_img = _render_page(left_doc[page_index])
-        right_img = _render_page(right_doc[page_index])
+        left_crop = _render_region(left_doc[page_index], source_rect)
+        try:
+            right_crop = _render_region(right_doc[page_index], target_rect)
+        except BaseException:
+            left_crop.close()
+            raise
 
-    left_crop = _crop_rect(left_img, source_rect)
-    right_crop = _crop_rect(right_img, target_rect)
-    left_img.close()
-    right_img.close()
     diff_img: Image.Image | None = None
     try:
         if right_crop.size != left_crop.size:
@@ -486,8 +492,6 @@ def _compare_pdf_page_images(
         if image_changed and metadata['normalized_page_size'] and pixels is not None and (pixels < 3000 or (fraction is not None and fraction < 0.001)):
             image_changed = False
         if image_changed and metadata['alignment_applied'] and 'поворот' in alignment_summary and pixels is not None and pixels >= 4000 and fraction is not None and fraction < 0.002:
-            image_changed = False
-        if image_changed and metadata['alignment_applied'] and 'сдвиг' in alignment_summary and pixels is not None and pixels < 1000:
             image_changed = False
         return diff_image, '; '.join(notes), image_changed, metadata
     finally:

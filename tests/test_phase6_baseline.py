@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import fitz
 
 from pdf_compare import compare_pdfs
@@ -62,33 +59,16 @@ def test_phase6_stable_detection_invariants(tmp_path):
         assert (page.image_changed, page.text_changed) == outcome
 
 
-def test_checked_in_phase6_baseline_records_known_gaps():
-    payload = json.loads(Path('quality/results/phase6-baseline.json').read_text(encoding='utf-8'))
-
-    assert payload['schema_version'] == 1
-    assert payload['summary']['case_count'] == 10
-    assert payload['summary']['run_count'] == 30
-    mismatches = {
-        case['name']
-        for case in payload['cases']
-        if any(not run['target_match'] for run in case['runs'])
-    }
-    assert mismatches == {
-        'page_shift_2pt',
-        'page_scale_1pct',
-        'page_rotation_0_5deg',
-        'vector_vs_scan',
-    }
-
-
-def test_checked_in_phase6_aligned_candidate_closes_baseline_gaps():
-    payload = json.loads(Path('quality/results/phase6-aligned.json').read_text(encoding='utf-8'))
-
-    assert payload['align_pages'] is True
-    assert payload['summary'] == {
-        'case_count': 10,
-        'run_count': 30,
-        'target_matches': 30,
-        'target_mismatches': 0,
-    }
-    assert all(run['target_match'] for case in payload['cases'] for run in case['runs'])
+def test_synthetic_alignment_matrix(tmp_path):
+    root = tmp_path / 'matrix'
+    generate_dataset(root)
+    for precision in (1, 50, 100):
+        for case in CASES:
+            page = compare_pdfs(
+                str(root / case.left), str(root / case.right),
+                precision=precision, align_pages=True,
+                artifact_writer=discard_artifact,
+            )['pages'][0]
+            assert (page.image_changed, page.text_changed) == (
+                case.expected_image_changed, case.expected_text_changed,
+            ), (case.name, precision, page.note)

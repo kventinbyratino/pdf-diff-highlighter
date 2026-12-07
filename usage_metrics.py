@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import threading
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -50,18 +53,44 @@ def _normalize(raw: Any) -> dict[str, Any]:
     }
 
 
+@contextmanager
+def _write_lock(path: Path):
+    with _lock:
+        if os.name != 'posix':
+            yield
+            return
+        import fcntl
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Не блокируем заменяемый JSON: у файла блокировки постоянный inode.
+        with path.with_name(f'.{path.name}.lock').open('ab') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+
+
 def _read(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return DEFAULT_METRICS.copy()
     try:
-        return _normalize(json.loads(path.read_text(encoding='utf-8')))
-    except (OSError, json.JSONDecodeError):
-        return DEFAULT_METRICS.copy()
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return _normalize({})
+    if not isinstance(raw, dict):
+        raise ValueError('Invalid usage metrics document')
+    return _normalize(raw)
 
 
 def _write(path: Path, metrics: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(_normalize(metrics), ensure_ascii=False, indent=2), encoding='utf-8')
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                     prefix=f'.{path.name}.', delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(_normalize(metrics), handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def get_metrics(app: Flask) -> dict[str, int]:
@@ -82,8 +111,8 @@ def resolve_visitor_id(request: Request) -> tuple[str, bool]:
 
 
 def record_visit(app: Flask, visitor_id: str) -> dict[str, int]:
-    with _lock:
-        path = metrics_path(app)
+    path = metrics_path(app)
+    with _write_lock(path):
         metrics = _read(path)
         if visitor_id not in metrics['visitors']:
             metrics['visitors'].append(visitor_id)
@@ -97,8 +126,8 @@ def record_visit(app: Flask, visitor_id: str) -> dict[str, int]:
 
 
 def record_comparison(app: Flask, visitor_id: str) -> dict[str, int]:
-    with _lock:
-        path = metrics_path(app)
+    path = metrics_path(app)
+    with _write_lock(path):
         metrics = _read(path)
         if visitor_id not in metrics['visitors']:
             metrics['visitors'].append(visitor_id)
@@ -115,8 +144,8 @@ def record_comparison(app: Flask, visitor_id: str) -> dict[str, int]:
 def record_uploads(app: Flask, count: int) -> dict[str, int]:
     if count <= 0:
         return get_metrics(app)
-    with _lock:
-        path = metrics_path(app)
+    path = metrics_path(app)
+    with _write_lock(path):
         metrics = _read(path)
         metrics['uploads'] += count
         _write(path, metrics)

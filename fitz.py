@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -107,11 +108,26 @@ class _LoadedPage(_BasePage):
         super().__init__(parent, width, height)
         self._page = page
 
-    def get_pixmap(self, matrix: Matrix | None = None, alpha: bool = False) -> Pixmap:
+    def raster_size(self, scale: float) -> tuple[int, int]:
+        width, height = self._page.get_size()
+        return math.ceil(width * scale), math.ceil(height * scale)
+
+    def get_pixmap(self, matrix: Matrix | None = None, alpha: bool = False, *,
+                   pixel_crop: tuple[int, int, int, int] | None = None) -> Pixmap:
         scale = matrix.a if matrix is not None else 1.0
-        bitmap = self._page.render(scale=scale)
-        image = bitmap.to_pil()
-        bitmap.close()
+        crop = (0., 0., 0., 0.)
+        if pixel_crop is not None:
+            width, height = self.raster_size(scale)
+            x, y, w, h = pixel_crop
+            # PDFium helper rounds margins up after scaling; use interior values
+            # of the rounding buckets to preserve exact integer pixel offsets.
+            crop = tuple((v - 0.5) / scale if v else 0.0
+                         for v in (x, height-y-h, width-x-w, y))
+        bitmap = self._page.render(scale=scale, crop=crop)
+        try:
+            image = bitmap.to_pil()
+        finally:
+            bitmap.close()
         if alpha:
             image = image.convert('RGBA')
         return Pixmap(image)
