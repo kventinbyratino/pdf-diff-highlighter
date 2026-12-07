@@ -419,6 +419,13 @@ class ComparisonJobManager:
                 self._active_process = None
                 self._condition.notify_all()
 
+    def wait_until_idle(self, timeout: float) -> bool:
+        with self._condition:
+            return self._condition.wait_for(
+                lambda: not self._pending and self._active_job_id is None and not self._interactive_active,
+                timeout=timeout,
+            )
+
     def shutdown(self) -> None:
         process: subprocess.Popen[bytes] | None
         with self._condition:

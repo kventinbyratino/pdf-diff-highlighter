@@ -78,18 +78,32 @@ def test_alignment_preserves_real_line_added_to_shifted_page(dataset):
         target=fitz.Rect(2, 2, PAGE_SIZE.width + 2, PAGE_SIZE.height + 2),
     )
 
+    import numpy as np
+    from quality.phase6_dataset import ADDED_LINE
+
+    images = {}
+
+    def capture(_number, kind, image):
+        images[kind] = np.asarray(image).copy()
+        return 'test-only'
+
     result = compare_pdfs(
         str(dataset / 'vector_base.pdf'),
         str(shifted_change),
         precision=50,
         align_pages=True,
-        artifact_writer=discard_artifact,
+        artifact_writer=capture,
     )
     page = result['pages'][0]
 
     assert page.alignment_applied is True
     assert page.image_changed is True
     assert 'структурные изменения' in page.note
+    rgb = images['diff'].astype(np.int16)
+    red = rgb[:, :, 0] - rgb[:, :, 1] > 20
+    x0, y0, x1, _ = ADDED_LINE
+    assert red[y0*3-5:y0*3+6, x0*3:x1*3].any(axis=0).mean() > 0.9
+    assert not red[:140, :].any()
 
 
 def test_close_page_proportions_are_normalized(dataset):

@@ -50,7 +50,7 @@ def _make_pdf(path: Path, text: str) -> None:
     document.close()
 
 
-def _multipart_compare(port: int, left: Path, right: Path) -> tuple[int, bytes]:
+def _multipart_compare(port: int, left: Path, right: Path, *, route="/compare") -> tuple[int, bytes]:
     boundary = '----pdf-diff-phase3-boundary'
     body = bytearray()
     for name, value in (('precision', '50'),):
@@ -69,7 +69,7 @@ def _multipart_compare(port: int, left: Path, right: Path) -> tuple[int, bytes]:
     connection = http.client.HTTPConnection('127.0.0.1', port, timeout=180)
     connection.request(
         'POST',
-        '/compare',
+        route,
         body=bytes(body),
         headers={'Content-Type': f'multipart/form-data; boundary={boundary}'},
     )
@@ -157,3 +157,77 @@ def test_gunicorn_serves_reload_and_survives_requests(tmp_path):
         if process.returncode not in (0, -signal.SIGTERM):
             output = process.stdout.read() if process.stdout else ''
             raise AssertionError(f'Gunicorn exited with {process.returncode}:\n{output}')
+
+
+
+def test_reload_preserves_running_comparison(tmp_path):
+    import json
+
+    port = _free_port()
+    base = f'http://127.0.0.1:{port}'
+    started = tmp_path / 'started'
+    release = tmp_path / 'release'
+    stub = tmp_path / 'hold_worker.py'
+    stub.write_text(
+        'import os, sys, time\nfrom pathlib import Path\n'
+        f'Path({str(started)!r}).touch()\n'
+        f'while not Path({str(release)!r}).exists(): time.sleep(0.02)\n'
+        'os.execv(sys.executable, [sys.executable, "comparison_job_worker.py", *sys.argv[1:]])\n'
+    )
+    (tmp_path / 'test_app.py').write_text(
+        'from app import app\n'
+        f'app.config["COMPARISON_JOB_WORKER_COMMAND"] = [{sys.executable!r}, {str(stub)!r}]\n'
+    )
+    repo = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PORT=str(port), PYTHONPATH=os.pathsep.join(map(str, (tmp_path, repo))),
+               COMPARISON_JOB_ROOT=str(tmp_path / 'jobs'), RESULT_ARTIFACT_ROOT=str(tmp_path / 'artifacts'),
+               USAGE_METRICS_PATH=str(tmp_path / 'metrics.json'))
+
+    def until(check):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if check():
+                return
+            time.sleep(.025)
+        raise AssertionError('Expected job or worker state was not reached')
+
+    config = 'guni' + 'corn.conf.py'
+    program = Path(sys.executable).with_name('guni' + 'corn')
+    with (tmp_path / 'server.log').open('w') as log:
+        process = subprocess.Popen([str(program), '-c', config, 'test_app:app'],
+                                   cwd=repo, env=env, stdout=log, stderr=log)
+        try:
+            _wait_for_health(base + '/health')
+            old = _worker_pids(process.pid)
+            assert len(old) == 1
+            left, right = tmp_path / 'left.pdf', tmp_path / 'right.pdf'
+            _make_pdf(left, 'Before')
+            _make_pdf(right, 'After')
+            status, body = _multipart_compare(port, left, right, route='/api/jobs')
+            assert status == 202
+            accepted = json.loads(body)
+            job_id = accepted['job']['job_id']
+            until(started.exists)
+            state = tmp_path / 'jobs' / job_id / 'state.json'
+            assert json.loads(state.read_text())['status'] == 'running'
+            process.send_signal(signal.SIGHUP)
+            until(lambda: bool(_worker_pids(process.pid) - old))
+            old_pid = next(iter(old))
+            until(lambda: f'Worker exiting (pid: {old_pid})' in (tmp_path / 'server.log').read_text())
+            release.touch()
+            until(lambda: not (_worker_pids(process.pid) & old))
+            _wait_for_health(base + '/health')
+            path = base + '/api/jobs/' + job_id
+            headers = {'X-Job-Token': accepted['job_token']}
+            with urllib.request.urlopen(urllib.request.Request(path, headers=headers), timeout=5) as response:
+                assert json.load(response)['job']['status'] == 'completed'
+            with urllib.request.urlopen(urllib.request.Request(path + '/result', headers=headers), timeout=5) as response:
+                assert b'data-compare-slider' in response.read()
+        finally:
+            release.touch()
+            process.terminate()
+            try:
+                process.wait(timeout=12)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)

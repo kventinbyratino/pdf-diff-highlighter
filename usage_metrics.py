@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import threading
 import uuid
 from pathlib import Path
@@ -51,17 +53,28 @@ def _normalize(raw: Any) -> dict[str, Any]:
 
 
 def _read(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return DEFAULT_METRICS.copy()
     try:
-        return _normalize(json.loads(path.read_text(encoding='utf-8')))
-    except (OSError, json.JSONDecodeError):
-        return DEFAULT_METRICS.copy()
+        raw = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return _normalize({})
+    if not isinstance(raw, dict):
+        raise ValueError('Invalid usage metrics document')
+    return _normalize(raw)
 
 
 def _write(path: Path, metrics: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(_normalize(metrics), ensure_ascii=False, indent=2), encoding='utf-8')
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                     prefix=f'.{path.name}.', delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(_normalize(metrics), handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def get_metrics(app: Flask) -> dict[str, int]:
